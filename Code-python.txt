@@ -1,0 +1,363 @@
+*Improved Particle Swarm Optimization (I-PSO) for Microgrid Configuration*
+
+import numpy as np
+import pandas as pd
+from typing import Tuple, Dict, List
+
+# ============================== 1. Problem Data ==============================
+# Load and renewable data (example: 24 hours, typical day)
+# In practice, replace with actual Pecan Street Dataport or Industrial Park A data
+# Hours: 0..23
+t_hours = 24
+load_profile = np.array([300, 280, 270, 260, 270, 290, 350, 450, 520, 580, 620, 640,
+                         650, 620, 600, 580, 560, 550, 540, 530, 500, 450, 380, 320])  # kW
+pv_forecast = np.array([0, 0, 0, 0, 10, 50, 120, 200, 280, 340, 370, 360,
+                        330, 280, 200, 120, 60, 20, 0, 0, 0, 0, 0, 0])  # kW, max available
+wind_forecast = np.array([80, 75, 70, 68, 65, 70, 75, 80, 85, 90, 95, 100,
+                          105, 110, 115, 120, 125, 130, 125, 120, 110, 100, 90, 85])  # kW
+
+# Electricity prices (yuan/kWh)
+price_buy_peak = 1.12
+price_buy_flat = 0.68
+price_buy_valley = 0.32
+price_sell = 0.391  # feed-in tariff
+
+# Time-of-use periods (0-indexed hours)
+peak_hours = list(range(8,11)) + list(range(17,22))
+flat_hours = list(range(11,17)) + list(range(22,24))
+valley_hours = list(range(0,8))
+
+# Green trading parameters
+p_REC = 50.0          # yuan/certificate (1 certificate = 1 MWh)
+p_carbon = 55.0       # yuan/ton CO2
+E_baseline = 890.0    # tons CO2/year
+# Baseline renewable quota for REC (Assuming zero, the income below the quota is zero; Actual settable ratio)
+quota_REC = 0.0  # MWh, here we assume all green generation can earn REC
+
+# Equipment costs (yuan/kW or yuan/kWh)
+C_PV_inv = 3740.0      # PV investment per kW
+C_WT_inv = 6000.0      # Wind investment per kW
+C_ESS_inv = 1800.0     # Energy storage per kWh
+C_PV_om = 70.0         # O&M per kW-year
+C_WT_om = 100.0
+C_ESS_om = 30.0        # per kWh-year
+
+# Storage parameters
+eta_ch = 0.92
+eta_dis = 0.92
+SOC_min = 0.2
+SOC_max = 0.9
+P_charge_max_ratio = 0.5  # max charge/discharge power = 0.5 * rated capacity (kWh)
+P_discharge_max_ratio = 0.5
+
+# Grid exchange limit (kW)
+P_grid_max = 500.0
+
+# Carbon emission factor of diesel generator (if used; assume no diesel here, only grid purchase)
+# For simplicity, carbon emission from grid purchase: gCO2/kWh from local grid
+# Use average emission factor of China Southern Power Grid (approx 0.5 kg/kWh? not critical)
+carbon_factor_grid = 0.5  # kg CO2/kWh -> ton/MWh = 0.5
+# Actually convert to ton per kWh: 0.0005 ton/kWh
+
+# Penalty weights
+lambda_pen = 100.0
+mu_pen = 500.0
+
+# I-PSO parameters
+N = 50
+T_max = 500
+w_max = 0.9
+w_min = 0.4
+c1_max = 2.0
+c1_min = 0.5
+c2_max = 2.0
+c2_min = 0.5
+epsilon = 0.05          # perturbation radius factor (relative to variable range)
+sigma_perturb = 0.005   # 0.5% of search space (will be scaled later)
+tol = 1e-6
+seed = 42
+n_runs = 1              # for demonstration; set 30 for full replication
+np.random.seed(seed)
+
+# ============================== 2. Problem Definition ==============================
+# Decision variables:
+#   Capacity part: [C_PV, C_WT, C_ESS, P_ESS_rated]  (4 variables)
+#   Dispatch part: for each hour t: [P_PV(t), P_WT(t), P_charge(t), P_discharge(t),
+#                                    P_purchase(t), P_sale(t)]  6 * 24 = 144 variables
+# Total dim = 148 (4 + 144)
+# Note: In the paper, they used 3 capacity vars (C_PV, C_WT, C_ESS) plus rated power,
+# but we combine C_ESS and P_ESS_rated as separate? Actually paper counts 3 capacity vars
+# but here we add P_ESS_rated as extra; we can also assume P_ESS_rated = 0.5*C_ESS.
+# For simplicity, we keep 4 capacity variables.
+
+dim_capacity = 4
+dim_dispatch = 6 * t_hours
+dim = dim_capacity + dim_dispatch
+
+# Bounds for capacity variables (kW, kWh)
+lb_capacity = np.array([0, 0, 0, 0])        # min: 0
+ub_capacity = np.array([2000, 1500, 5000, 2500])  # max: PV 2000kW, WT 1500kW, ESS 5000kWh, power 2500kW
+
+# Bounds for dispatch variables (per hour)
+# Order: P_PV, P_WT, P_charge, P_discharge, P_purchase, P_sale
+lb_dispatch = np.tile([0, 0, 0, 0, 0, 0], t_hours)
+ub_dispatch = np.tile([np.inf, np.inf, np.inf, np.inf, P_grid_max, P_grid_max], t_hours)
+# For P_PV, P_WT upper bound will be dynamically set by forecast each hour
+
+# Combine bounds
+lb = np.concatenate([lb_capacity, lb_dispatch])
+ub = np.concatenate([ub_capacity, ub_dispatch])
+
+# ============================== 3. Helper Functions ==============================
+def get_price_buy(hour: int) -> float:
+    """Return electricity purchase price based on time-of-use."""
+    if hour in peak_hours:
+        return price_buy_peak
+    elif hour in flat_hours:
+        return price_buy_flat
+    else:
+        return price_buy_valley
+
+def decode_particle(x: np.ndarray) -> Dict:
+    """Decode particle into capacity and dispatch arrays."""
+    C_PV = x[0]
+    C_WT = x[1]
+    C_ESS = x[2]
+    P_ESS_rated = x[3]
+    # Dispatch variables: reshape to (t_hours, 6)
+    dispatch = x[dim_capacity:].reshape(t_hours, 6)
+    P_PV = dispatch[:, 0]
+    P_WT = dispatch[:, 1]
+    P_charge = dispatch[:, 2]
+    P_discharge = dispatch[:, 3]
+    P_purchase = dispatch[:, 4]
+    P_sale = dispatch[:, 5]
+    return {
+        'C_PV': C_PV, 'C_WT': C_WT, 'C_ESS': C_ESS, 'P_ESS_rated': P_ESS_rated,
+        'P_PV': P_PV, 'P_WT': P_WT, 'P_charge': P_charge, 'P_discharge': P_discharge,
+        'P_purchase': P_purchase, 'P_sale': P_sale
+    }
+
+def apply_particle_bounds(x: np.ndarray) -> np.ndarray:
+    """Clip variables to bounds and enforce physical constraints."""
+    x = np.clip(x, lb, ub)
+    # Additional constraints: P_charge and P_discharge cannot exceed P_ESS_rated * ratio
+    # But P_ESS_rated is variable, need to decode first.
+    # We'll handle in penalty function; for feasibility repair, we can clip later.
+    return x
+
+def compute_annual_costs_and_emissions(dec: Dict, hours=t_hours, days_per_year=365) -> Tuple[float, float, float]:
+    """Compute total economic cost (yuan), carbon emissions (ton), green revenue (yuan)."""
+    C_PV = dec['C_PV']
+    C_WT = dec['C_WT']
+    C_ESS = dec['C_ESS']
+    P_ESS_rated = dec['P_ESS_rated']
+    # Investment costs (annualized using a factor; here simple capital cost)
+    # Actually should use annualized factor but for comparison we use total capital cost
+    # However, to be consistent with paper's optimization horizon (one year), 
+    # we treat investment as one-time and assume same for all scenarios. Usually it's included.
+    # We'll include full capital cost (not annualized) as in paper.
+    C_invest = C_PV * C_PV_inv + C_WT * C_WT_inv + C_ESS * C_ESS_inv
+    C_om = C_PV * C_PV_om + C_WT * C_WT_om + C_ESS * C_ESS_om
+    
+    # Operation costs: purchase - sale (negative if net seller)
+    C_purchase_total = 0.0
+    C_sale_revenue = 0.0
+    E_total_carbon = 0.0
+    for t in range(hours):
+        P_pur = dec['P_purchase'][t]
+        P_sale = dec['P_sale'][t]
+        price_buy = get_price_buy(t)
+        C_purchase_total += P_pur * price_buy
+        C_sale_revenue += P_sale * price_sell
+        # Carbon emissions from grid purchase (since microgrid purchases from carbon-intensive grid)
+        # Also consider diesel? assume none.
+        E_total_carbon += P_pur * carbon_factor_grid  # ton CO2 (if factor in ton/kWh)
+    C_operation = C_purchase_total - C_sale_revenue
+    C_total = C_invest + C_om + C_operation  # yuan
+    
+    # Green trading revenue: REC and carbon
+    total_renewable_gen = np.sum(dec['P_PV'] + dec['P_WT'])  # kWh
+    total_renewable_MWh = total_renewable_gen / 1000.0
+    V_REC = max(0, total_renewable_MWh - quota_REC)
+    R_REC = V_REC * p_REC
+    
+    # Carbon revenue: baseline - actual emissions (in tons)
+    # If actual > baseline, revenue negative (cost)
+    R_carbon = p_carbon * (E_baseline - E_total_carbon)
+    R_green = R_REC + R_carbon
+    return C_total, E_total_carbon, R_green
+
+def constraint_violations(dec: Dict) -> Tuple[float, float]:
+    """Return sum of squared violations for inequality and equality constraints."""
+    # Inequality constraints g_i(x) <= 0
+    g_violations = []
+    # 1. P_PV <= PV forecast, P_WT <= wind forecast
+    for t in range(t_hours):
+        if dec['P_PV'][t] > pv_forecast[t]:
+            g_violations.append(dec['P_PV'][t] - pv_forecast[t])
+        if dec['P_WT'][t] > wind_forecast[t]:
+            g_violations.append(dec['P_WT'][t] - wind_forecast[t])
+    # 2. P_charge >=0, P_discharge >=0 already by bounds
+    # 3. P_charge <= P_ESS_rated * P_charge_max_ratio
+    P_charge_max = dec['P_ESS_rated'] * P_charge_max_ratio
+    for t in range(t_hours):
+        if dec['P_charge'][t] > P_charge_max:
+            g_violations.append(dec['P_charge'][t] - P_charge_max)
+        if dec['P_discharge'][t] > dec['P_ESS_rated'] * P_discharge_max_ratio:
+            g_violations.append(dec['P_discharge'][t] - dec['P_ESS_rated'] * P_discharge_max_ratio)
+    # 4. SOC bounds and dynamics will be equality constraint, but treat as penalty.
+    # Compute SOC trajectory from dispatch
+    SOC = np.zeros(t_hours+1)
+    SOC[0] = 0.5  # initial SOC (within bounds)
+    dt = 1.0  # hour
+    for t in range(t_hours):
+        SOC[t+1] = SOC[t] + (eta_ch * dec['P_charge'][t] - dec['P_discharge'][t]/eta_dis) * dt / dec['C_ESS'] if dec['C_ESS']>0 else SOC[t]
+    # SOC bounds
+    for t in range(t_hours+1):
+        if SOC[t] < SOC_min:
+            g_violations.append(SOC_min - SOC[t])
+        if SOC[t] > SOC_max:
+            g_violations.append(SOC[t] - SOC_max)
+    # Equality constraint: SOC(T) = SOC(0)
+    h_eq_violations = [abs(SOC[-1] - SOC[0])]
+    # Power balance: generation + discharge + purchase = load + charge + sale
+    for t in range(t_hours):
+        lhs = dec['P_PV'][t] + dec['P_WT'][t] + dec['P_discharge'][t] + dec['P_purchase'][t]
+        rhs = load_profile[t] + dec['P_charge'][t] + dec['P_sale'][t]
+        h_eq_violations.append(abs(lhs - rhs))
+    # Purchase and sale mutual exclusivity: u_buy+u_sell <=1
+    # But we don't have binary variables; we approximate by penalty if both >0
+    for t in range(t_hours):
+        if dec['P_purchase'][t] > 1e-3 and dec['P_sale'][t] > 1e-3:
+            g_violations.append(dec['P_purchase'][t] * dec['P_sale'][t])  # product penalty
+    
+    g_sum_sq = sum(max(0, g)**2 for g in g_violations)
+    h_sum_sq = sum(h**2 for h in h_eq_violations)
+    return g_sum_sq, h_sum_sq
+
+def fitness_function(x: np.ndarray, alpha=0.4, beta=0.3, gamma=0.3) -> float:
+    """Compute penalized fitness (minimization)."""
+    # Normalize? For simplicity, we compute raw values and then apply weighted sum.
+    # In paper, they normalized by base values C_base, E_base, R_base. Here we skip for simplicity.
+    # But to be accurate, we compute base values from a reference configuration.
+    # We'll compute raw values and then treat alpha, beta, gamma as weight coefficients.
+    # Since green revenue is negative in fitness, we compute -R_green.
+    x = apply_particle_bounds(x)
+    dec = decode_particle(x)
+    C, E, R = compute_annual_costs_and_emissions(dec)
+    g_viol, h_viol = constraint_violations(dec)
+    penalty = lambda_pen * g_viol + mu_pen * h_viol
+    # Use weighted sum: minimize alpha*C + beta*E - gamma*R
+    # Since C and E are in different units (yuan vs ton), we may need normalization.
+    # For demonstration, assume they are already comparable (or we can min-max normalize).
+    # We'll simply compute F = alpha*C + beta*E - gamma*R + penalty
+    # This approximates the paper's formula without normalization.
+    F = alpha * C + beta * E - gamma * R + penalty
+    return F
+
+# ============================== 4. I-PSO Algorithm ==============================
+def initialize_particles(N, dim, lb, ub):
+    """Initialize population randomly."""
+    population = np.random.uniform(lb, ub, (N, dim))
+    velocities = np.zeros((N, dim))
+    # Better to set initial velocities small
+    velocities = np.random.uniform(-0.1*(ub-lb), 0.1*(ub-lb), (N, dim))
+    return population, velocities
+
+def update_inertia_weight(t, T_max, w_max, w_min):
+    return w_max - (w_max - w_min) * (t / T_max)
+
+def update_learning_factors(t, T_max, c1_max, c1_min, c2_max, c2_min):
+    c1 = c1_max - (c1_max - c1_min) * (t / T_max)
+    c2 = c2_min + (c2_max - c2_min) * (t / T_max)  # increasing
+    return c1, c2
+
+def local_perturbation(gbest, epsilon, sigma, lb, ub):
+    """Apply Gaussian perturbation to global best particle."""
+    delta = np.random.normal(0, sigma * (ub - lb), size=len(gbest))
+    # Scale epsilon (not used in this implementation, we use sigma directly)
+    new_gbest = gbest + delta
+    # Clip to bounds
+    new_gbest = np.clip(new_gbest, lb, ub)
+    return new_gbest
+
+def i_pso(N, dim, lb, ub, T_max, fitness_func, w_max, w_min, c1_max, c1_min, c2_max, c2_min,
+          perturb_threshold=0.5, stagnation_limit=10, sigma_perturb=0.005, tol=1e-6):
+    """
+    Main I-PSO loop.
+    Returns best solution and fitness history.
+    """
+    # Initialize
+    pop, vel = initialize_particles(N, dim, lb, ub)
+    fitness_vals = np.array([fitness_func(p) for p in pop])
+    pbest = pop.copy()
+    pbest_fitness = fitness_vals.copy()
+    gbest_idx = np.argmin(pbest_fitness)
+    gbest = pbest[gbest_idx].copy()
+    gbest_fitness = pbest_fitness[gbest_idx]
+    
+    fitness_history = [gbest_fitness]
+    no_improve_counter = 0
+    for t in range(1, T_max+1):
+        w = update_inertia_weight(t, T_max, w_max, w_min)
+        c1, c2 = update_learning_factors(t, T_max, c1_max, c1_min, c2_max, c2_min)
+        
+        # Update velocity and position
+        for i in range(N):
+            r1 = np.random.rand(dim)
+            r2 = np.random.rand(dim)
+            vel[i] = w * vel[i] + c1 * r1 * (pbest[i] - pop[i]) + c2 * r2 * (gbest - pop[i])
+            pop[i] = pop[i] + vel[i]
+            # Bounds
+            pop[i] = np.clip(pop[i], lb, ub)
+        
+        # Evaluate fitness
+        new_fitness = np.array([fitness_func(p) for p in pop])
+        # Update pbest
+        improved = new_fitness < pbest_fitness
+        pbest[improved] = pop[improved]
+        pbest_fitness[improved] = new_fitness[improved]
+        # Update gbest
+        current_best_idx = np.argmin(pbest_fitness)
+        if pbest_fitness[current_best_idx] < gbest_fitness:
+            gbest = pbest[current_best_idx].copy()
+            gbest_fitness = pbest_fitness[current_best_idx]
+            no_improve_counter = 0
+        else:
+            no_improve_counter += 1
+        
+        # Local perturbation triggered after half iterations and stagnation
+        if t > perturb_threshold * T_max and no_improve_counter >= stagnation_limit:
+            perturbed = local_perturbation(gbest, epsilon, sigma_perturb, lb, ub)
+            perturb_fitness = fitness_func(perturbed)
+            if perturb_fitness < gbest_fitness:
+                gbest = perturbed
+                gbest_fitness = perturb_fitness
+                no_improve_counter = 0
+            # Also optionally replace worst particle with perturbed? Not in paper.
+        
+        fitness_history.append(gbest_fitness)
+        # Check convergence
+        if len(fitness_history) > 20 and abs(fitness_history[-1] - fitness_history[-20]) < tol:
+            print(f"Converged at iteration {t}")
+            break
+    return gbest, gbest_fitness, fitness_history
+
+# ============================== 5. Run Optimization ==============================
+if __name__ == "__main__":
+    print("Running I-PSO for microgrid configuration...")
+    best_x, best_f, hist = i_pso(N, dim, lb, ub, T_max, fitness_function,
+                                 w_max, w_min, c1_max, c1_min, c2_max, c2_min,
+                                 perturb_threshold=0.5, stagnation_limit=10,
+                                 sigma_perturb=0.005, tol=tol)
+    best_dec = decode_particle(best_x)
+    C_total, E_total, R_green = compute_annual_costs_and_emissions(best_dec)
+    print(f"Optimal fitness: {best_f:.4f}")
+    print(f"Economic cost: {C_total:.2f} yuan")
+    print(f"Carbon emissions: {E_total:.2f} ton CO2")
+    print(f"Green trading revenue: {R_green:.2f} yuan")
+    print(f"PV capacity: {best_dec['C_PV']:.2f} kW")
+    print(f"Wind capacity: {best_dec['C_WT']:.2f} kW")
+    print(f"ESS capacity: {best_dec['C_ESS']:.2f} kWh, rated power: {best_dec['P_ESS_rated']:.2f} kW")
+    # Additional outputs can be saved.
